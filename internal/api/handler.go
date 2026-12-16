@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -42,7 +43,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 
 	var e event.Event
-	if err := dec.Decode(&e); err != nil {
+	if err := decodeSingle(dec, &e); err != nil {
 		h.metrics.EventReceived("unknown", metrics.ResultInvalid)
 		writeJSON(w, http.StatusBadRequest, errorBody{Code: "invalid_json", Message: "body must be a single JSON object with known fields"})
 		return
@@ -71,6 +72,17 @@ func (h *handler) publishFailed(w http.ResponseWriter, e event.Event, err error)
 	h.log.Error("publish failed", "event_id", e.EventID, "err", err)
 	w.Header().Set("Retry-After", "1")
 	writeJSON(w, http.StatusServiceUnavailable, errorBody{Code: "unavailable", Message: "event not accepted, retry later"})
+}
+
+// decodeSingle decodes exactly one JSON value; anything after it is an error.
+func decodeSingle(dec *json.Decoder, v any) error {
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after JSON object")
+	}
+	return nil
 }
 
 func channelLabel(c event.Channel) string {
