@@ -39,6 +39,9 @@ func TestIngest(t *testing.T) {
 		{"bad channel", `{"event_id":"e1","user_id":"u1","type":"welcome","channel":"fax"}`, nil, http.StatusBadRequest, 0},
 		{"missing ids", `{"type":"welcome","channel":"sms"}`, nil, http.StatusBadRequest, 0},
 		{"unknown field", `{"event_id":"e1","user_id":"u1","type":"t","channel":"push","extra":1}`, nil, http.StatusBadRequest, 0},
+		{"second object", `{"event_id":"e1","user_id":"u1","type":"t","channel":"push"}{}`, nil, http.StatusBadRequest, 0},
+		{"trailing garbage", `{"event_id":"e1","user_id":"u1","type":"t","channel":"push"}x`, nil, http.StatusBadRequest, 0},
+		{"trailing whitespace", "{\"event_id\":\"e1\",\"user_id\":\"u1\",\"type\":\"t\",\"channel\":\"push\"}\n", nil, http.StatusAccepted, 1},
 		{"queue full", `{"event_id":"e1","user_id":"u1","type":"t","channel":"push"}`, broker.ErrQueueFull, http.StatusServiceUnavailable, 0},
 	}
 	for _, c := range cases {
