@@ -17,7 +17,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := app.New(config.Load(), log).Run(ctx); err != nil {
+	a, err := app.New(config.Load(), log)
+	if err != nil {
+		log.Error("startup failed", "err", err)
+		os.Exit(1)
+	}
+	if err := a.Run(ctx); err != nil {
 		log.Error("notiflow failed", "err", err)
 		os.Exit(1)
 	}
