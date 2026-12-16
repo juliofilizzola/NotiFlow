@@ -1,0 +1,174 @@
+openapi: 3.1.0
+info:
+  title: NotiFlow Ingestion API
+  version: 1.0.0
+  summary: Recebe eventos de notificação e os entrega de forma assíncrona.
+  description: |
+    A API só recebe e valida eventos. A entrega (email, SMS, push) acontece depois,
+    no processamento assíncrono.
+
+    **Garantias**
+    - `202 Accepted` significa que o evento foi publicado no broker. Não significa que
+      a notificação foi entregue.
+    - `event_id` é a chave de idempotência. Reenviar o mesmo `event_id` é seguro: o
+      processamento ignora duplicatas dentro do TTL de conclusão.
+    - Em `503`, o cliente deve reenviar o mesmo evento após `Retry-After`.
+
+    **Limites**
+    - Corpo de até 64 KB. Acima disso a resposta é `400` com `code: invalid_json`.
+    - O corpo deve ser um único objeto JSON. Campos desconhecidos são rejeitados.
+servers:
+  - url: http://localhost:8080
+    description: Ambiente local (docker compose e `go run`)
+tags:
+  - name: events
+    description: Ingestão de eventos
+  - name: operations
+    description: Saúde e métricas do serviço
+
+paths:
+  /v1/events:
+    post:
+      tags: [events]
+      operationId: ingestEvent
+      summary: Recebe um evento de notificação
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EventRequest"
+            examples:
+              email:
+                summary: Boas-vindas por email
+                value:
+                  event_id: evt-1
+                  user_id: u1
+                  type: welcome
+                  channel: email
+                  data:
+                    name: Ana
+              push:
+                summary: Push sem dados extras
+                value:
+                  event_id: evt-2
+                  user_id: u1
+                  type: order_shipped
+                  channel: push
+      responses:
+        "202":
+          description: Evento aceito e publicado no broker.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptedResponse"
+        "400":
+          description: Corpo inválido (JSON malformado, campo desconhecido, dados após o objeto ou corpo acima de 64 KB) ou evento inválido.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                invalid_json:
+                  value: { code: invalid_json, message: "body must be a single JSON object with known fields" }
+                validation_failed:
+                  value: { code: validation_failed, message: "channel must be one of \"email\", \"sms\", \"push\"" }
+        "503":
+          description: Broker indisponível ou fila cheia. Reenvie o mesmo evento após `Retry-After`.
+          headers:
+            Retry-After:
+              description: Segundos até nova tentativa.
+              schema:
+                type: integer
+                const: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: Verifica se o processo está no ar
+      responses:
+        "200":
+          description: Processo em execução. Não verifica dependências.
+
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: Métricas no formato Prometheus (texto)
+      responses:
+        "200":
+          description: Métricas em formato de exposição Prometheus 0.0.4.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  schemas:
+    EventRequest:
+      type: object
+      description: Evento enviado pelo cliente.
+      additionalProperties: false
+      required: [event_id, user_id, type, channel]
+      properties:
+        received_at:
+          type: string
+          format: date-time
+          readOnly: true
+          description: Ignorado na entrada. O servidor define o horário de recebimento e sobrescreve este valor.
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "\\S"
+          description: Identificador único do evento e chave de idempotência. Não pode ser vazio ou só espaços.
+          examples: [evt-1]
+        user_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "\\S"
+          description: Destinatário da notificação. Não pode ser vazio ou só espaços.
+          examples: [u1]
+        type:
+          type: string
+          minLength: 1
+          pattern: "\\S"
+          description: "Tipo de notificação, definido pelo produtor (ex.: welcome, order_shipped)."
+          examples: [welcome]
+        channel:
+          type: string
+          enum: [email, sms, push]
+          description: Canal de entrega.
+        data:
+          type: object
+          additionalProperties: true
+          description: Dados livres usados pelo template da notificação.
+
+    AcceptedResponse:
+      type: object
+      required: [event_id, status]
+      properties:
+        event_id:
+          type: string
+          examples: [evt-1]
+        status:
+          type: string
+          const: accepted
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [invalid_json, validation_failed, unavailable]
+          description: Código estável para o cliente tratar o erro.
+        message:
+          type: string
+          description: Mensagem legível. Não expõe detalhes internos.
