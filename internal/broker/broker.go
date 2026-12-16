@@ -35,18 +35,32 @@ type DeadLetter struct {
 	FailedAt  time.Time   `json:"failed_at"`
 }
 
+// Memory is an in-process broker. Only new publishes are bounded by queueSize;
+// a requeued delivery is already accepted, so Nack(true) never fails for lack of room.
+// The pump goroutine owns the consumer channel and closes it only after Close and
+// after every delivery has been acked or nacked, so Close drains in-flight work.
 type Memory struct {
-	mu     sync.RWMutex
-	closed bool
-	queue  chan Delivery
-	dlq    chan DeadLetter
+	mu       sync.RWMutex
+	closed   bool
+	intake   chan Delivery
+	out      chan Delivery
+	requeueC chan Delivery
+	settleC  chan struct{}
+	pumpDone chan struct{}
+	dlq      chan DeadLetter
 }
 
 func NewMemory(queueSize, dlqSize int) *Memory {
-	return &Memory{
-		queue: make(chan Delivery, queueSize),
-		dlq:   make(chan DeadLetter, dlqSize),
+	m := &Memory{
+		intake:   make(chan Delivery, queueSize),
+		out:      make(chan Delivery),
+		requeueC: make(chan Delivery),
+		settleC:  make(chan struct{}),
+		pumpDone: make(chan struct{}),
+		dlq:      make(chan DeadLetter, dlqSize),
 	}
+	go m.pump()
+	return m
 }
 
 func (m *Memory) Publish(ctx context.Context, e event.Event) error {
@@ -55,17 +69,19 @@ func (m *Memory) Publish(ctx context.Context, e event.Event) error {
 	if m.closed {
 		return ErrClosed
 	}
-	d := NewDelivery(e,
-		func() error { return nil },
+	var d Delivery
+	d = NewDelivery(e,
+		func() error { m.settle(); return nil },
 		func(requeue bool) error {
-			if !requeue {
-				return nil
+			if requeue {
+				return m.requeue(d)
 			}
-			return m.Publish(context.Background(), e)
+			m.settle()
+			return nil
 		},
 	)
 	select {
-	case m.queue <- d:
+	case m.intake <- d:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -74,7 +90,62 @@ func (m *Memory) Publish(ctx context.Context, e event.Event) error {
 	}
 }
 
-func (m *Memory) Deliveries() <-chan Delivery { return m.queue }
+// pump serves requeued deliveries first, then new ones, one at a time from intake
+// so that intake capacity keeps applying backpressure to the API.
+func (m *Memory) pump() {
+	var pending []Delivery
+	intake := m.intake
+	inFlight := 0
+	for {
+		if intake == nil && len(pending) == 0 && inFlight == 0 {
+			break
+		}
+		var in <-chan Delivery
+		if len(pending) == 0 {
+			in = intake
+		}
+		var out chan Delivery
+		var head Delivery
+		if len(pending) > 0 {
+			out, head = m.out, pending[0]
+		}
+		select {
+		case d, ok := <-in:
+			if !ok {
+				intake = nil
+				continue
+			}
+			pending = append(pending, d)
+			inFlight++
+		case r := <-m.requeueC:
+			pending = append(pending, r)
+		case out <- head:
+			pending = pending[1:]
+		case <-m.settleC:
+			inFlight--
+		}
+	}
+	close(m.out)
+	close(m.pumpDone)
+}
+
+func (m *Memory) requeue(d Delivery) error {
+	select {
+	case m.requeueC <- d:
+		return nil
+	case <-m.pumpDone:
+		return ErrClosed
+	}
+}
+
+func (m *Memory) settle() {
+	select {
+	case m.settleC <- struct{}{}:
+	case <-m.pumpDone:
+	}
+}
+
+func (m *Memory) Deliveries() <-chan Delivery { return m.out }
 
 func (m *Memory) PublishDLQ(ctx context.Context, dl DeadLetter) error {
 	select {
@@ -89,11 +160,13 @@ func (m *Memory) PublishDLQ(ctx context.Context, dl DeadLetter) error {
 
 func (m *Memory) DeadLetters() <-chan DeadLetter { return m.dlq }
 
+// Close stops new publishes. Deliveries already accepted are still handed out
+// until they are settled; Deliveries is closed afterwards.
 func (m *Memory) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.closed {
 		m.closed = true
-		close(m.queue)
+		close(m.intake)
 	}
 }
