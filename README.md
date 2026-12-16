@@ -9,6 +9,16 @@ curl -X POST localhost:8080/v1/events -d '{"event_id":"evt-1","user_id":"u1","ty
 curl localhost:8080/metrics
 ```
 
+## Status
+
+| Item | Situação |
+|---|---|
+| API, validação, worker pool, retry, rate limit, métricas, shutdown gracioso | Implementado |
+| Broker em memória (sem persistência) | Implementado |
+| Broker real (Kafka / RabbitMQ / SQS), Redis para idempotência, replay de DLQ, autenticação HMAC, OpenTelemetry | Planejado |
+
+Os trechos marcados como *planejado* descrevem o alvo de produção, não o código atual.
+
 ## Fluxo de dados
 
 ```
@@ -26,7 +36,7 @@ curl localhost:8080/metrics
                      │   worker 0                  worker 1      ...        worker N-1      (Worker Pool)
                      │        └──────────────── handle(event) ───────────────────┘
                      │                                  │
-                     │          1. Idempotency.Acquire(event_id, ProcessingTTL) ──▶ Redis SET NX PX
+                     │          1. Idempotency.Acquire(event_id, ProcessingTTL) ──▶ Redis SET NX PX (alvo; hoje em memória)
                      │                 └─ já existe ─▶ Ack + outcome=duplicate
                      │          2. retry.Do (máx 3 tentativas, backoff exponencial + jitter)
                      │               ├─ RateLimiter.Wait(channel)   token bucket por provedor
@@ -37,7 +47,7 @@ curl localhost:8080/metrics
                      │                                  │
                      ▼                                  ▼
                /metrics (Prometheus) ◀──────── metrics.Recorder          ┌──────────────┐
-                                                                         │  DLQ (+replay)│
+                                                                         │  DLQ (replay: planejado)│
                                                                          └──────────────┘
 ```
 
@@ -65,7 +75,7 @@ curl localhost:8080/metrics
 
 **Idempotência em duas fases.** `Acquire` só reivindica a chave com TTL curto (`ProcessingTTL`). Se o worker morrer, a chave expira e a redelivery do broker é processada; um `SETNX` "permanente" logo de cara perderia a mensagem. `ProcessingTTL` precisa superar o pior caso (`tentativas × AttemptTimeout + backoffs + espera de rate limit`). Se o store estiver fora, o worker *falha fechado* (requeue) em vez de arriscar envio duplicado.
 
-Implementação Redis do `contract.IdempotencyStore`:
+Implementação Redis (planejada) do `contract.IdempotencyStore`:
 
 ```go
 func (r *Redis) Acquire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
@@ -80,11 +90,11 @@ var releaseScript = redis.NewScript(`if redis.call("GET", KEYS[1]) == "processin
 
 **Retry.** 3 tentativas no total, `Base × 2^(n-1)` limitado por `MaxDelay`, com *equal jitter* (metade fixa, metade aleatória) para evitar thundering herd quando um provedor volta. Erros embrulhados com `retry.Permanent` (4xx, destinatário inválido, canal sem sender) vão direto para a DLQ. O retry é *in-worker* porque os atrasos são curtos (ms–s); para backoffs de minutos, troque por re-publicação com delay (SQS `DelaySeconds`, RabbitMQ delayed exchange, tópicos `retry-1m`/`retry-10m` no Kafka) para não prender workers.
 
-**DLQ.** Leva o evento original + motivo, nº de tentativas e se foi permanente. Se a publicação na DLQ falhar, a mensagem é *requeued*, nunca ack'ada — nada se perde. Ao entrar na DLQ a chave de idempotência é liberada, permitindo replay após corrigir a causa.
+**DLQ.** Leva o evento original + motivo, nº de tentativas e se foi permanente. Se a publicação na DLQ falhar, a mensagem é *requeued*, nunca ack'ada — nada se perde. Ao entrar na DLQ a chave de idempotência é liberada, permitindo replay após corrigir a causa. O replay ainda não existe: hoje a DLQ só é registrada em log.
 
 **Rate limiting.** Cada tentativa consome um token do canal antes de chamar o provedor, então retries também respeitam o limite. O bucket é por processo: com N réplicas, use `limite/N` ou mova para Redis (GCRA / `redis_rate`). Combine com particionamento por canal no broker para isolar um provedor lento (um canal saturado não deve consumir todos os workers — com tráfego misto, considere pools separados por canal).
 
-**Shutdown gracioso.** `SIGTERM` → para o HTTP → fecha a fila → workers drenam → após `shutdownTimeout` cancela o contexto; o trabalho interrompido é *requeued* (não vai para a DLQ, a falha não é do evento).
+**Shutdown gracioso.** `SIGTERM` → para o HTTP → fecha a fila → workers drenam → após `shutdownTimeout` cancela o contexto; o trabalho interrompido é *requeued* (não vai para a DLQ, a falha não é do evento). Com o broker em memória, entregas ainda pendentes no cancelamento forçado se perdem, pois não há persistência.
 
 ## Observabilidade
 
