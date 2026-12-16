@@ -1,0 +1,9 @@
+# binários e saídas de build/teste
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# configurações locais de IDE
+.idea/
