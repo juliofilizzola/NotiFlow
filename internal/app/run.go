@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+
+	"github.com/juliofilizzola/notiflow/internal/broker"
 )
 
 func (a *App) Run(ctx context.Context) error {
@@ -15,7 +18,9 @@ func (a *App) Run(ctx context.Context) error {
 		a.pool.Run(workCtx)
 		close(poolDone)
 	}()
-	go a.drainDLQ()
+	if dl, ok := a.broker.(deadLetterSource); ok {
+		go a.drainDLQ(dl.DeadLetters())
+	}
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -51,11 +56,22 @@ func (a *App) shutdown(cancelWork context.CancelFunc, poolDone <-chan struct{}) 
 		cancelWork()
 		<-poolDone
 	}
+	if c, ok := a.store.(io.Closer); ok {
+		if err := c.Close(); err != nil {
+			a.log.Error("idempotency store close", "err", err)
+		}
+	}
 	a.log.Info("stopped")
 }
 
-func (a *App) drainDLQ() {
-	for dl := range a.broker.DeadLetters() {
+// deadLetterSource is implemented by brokers that keep dead letters in process (memory).
+// Kafka writes them to a topic instead, so nothing needs to drain them here.
+type deadLetterSource interface {
+	DeadLetters() <-chan broker.DeadLetter
+}
+
+func (a *App) drainDLQ(dead <-chan broker.DeadLetter) {
+	for dl := range dead {
 		a.log.Warn("dlq", "event_id", dl.Event.EventID, "attempts", dl.Attempts, "permanent", dl.Permanent, "reason", dl.Reason)
 	}
 }
